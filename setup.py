@@ -21,8 +21,8 @@ OPTIONS = {
         "CFBundleName": "LiteWhisper",
         "CFBundleDisplayName": "LiteWhisper",
         "CFBundleIdentifier": "com.yasinkaraman.litewhisper",
-        "CFBundleShortVersionString": "0.10.0",
-        "CFBundleVersion": "0.10.0",
+        "CFBundleShortVersionString": "0.11.0",
+        "CFBundleVersion": "0.11.0",
         "LSUIElement": True,
         # Prevent macOS App Nap from throttling the menu-bar process while
         # no window is visible; App Nap delays CGEventTap callbacks and causes
