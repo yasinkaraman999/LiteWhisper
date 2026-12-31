@@ -27,6 +27,7 @@ from AppKit import (
     NSControlSizeSmall,
     NSFont,
     NSIndexSet,
+    NSLineBreakByTruncatingTail,
     NSMaxYEdge,
     NSMinYEdge,
     NSNoTitle,
@@ -37,6 +38,7 @@ from AppKit import (
     NSTableCellView,
     NSTableColumn,
     NSTableView,
+    NSTableViewUniformColumnAutoresizingStyle,
     NSView,
     NSViewController,
 )
@@ -49,7 +51,38 @@ from ui_helpers import ButtonTarget, keep_alive
 
 POPOVER_WIDTH = 360.0
 POPOVER_HEIGHT = 320.0
-ROW_HEIGHT = 34.0
+ROW_HEIGHT = 40.0
+
+
+def _money(value):
+    """A price per million tokens, trimmed to the precision that matters:
+    $0.05 stays $0.05, and $0.0004 keeps its significant digits."""
+    if value >= 10:
+        text = f"{value:.1f}"
+    elif value >= 1:
+        text = f"{value:.2f}"
+    elif value >= 0.01:
+        text = f"{value:.3f}"
+    else:
+        text = f"{value:.4f}"
+    return text.rstrip("0").rstrip(".")
+
+
+def _price_text(model):
+    """`$0.15 in · $0.60 out` per million tokens, or Free when both sides
+    are zero. Empty when OpenRouter gave no pricing at all."""
+    prompt = model.get("prompt_price")
+    completion = model.get("completion_price")
+    parts = []
+    if prompt:
+        parts.append(f"${_money(prompt)} in")
+    if completion:
+        parts.append(f"${_money(completion)} out")
+    if parts:
+        return " \u00b7 ".join(parts) + " /1M"
+    if prompt == 0 and completion == 0:
+        return "Free"
+    return ""
 
 
 class _ContentController(NSViewController):
@@ -84,23 +117,49 @@ class _PickerDelegate(NSObject):
     def tableView_viewForTableColumn_row_(self, table_view, column, row):
         m = self._picker._filtered[row]
         cell = NSTableCellView.alloc().init()
-        badge = " 🖼" if m.get("supports_images") else ""
-        title = nsui.label(f"{m['name']}{badge}", size=12.5)
-        subtitle = nsui.secondary(m["id"], size=10.0)
-        stack = nsui.vstack([title, subtitle], spacing=1.0)
-        cell.addSubview_(stack)
+        title = nsui.label(m["name"], size=12.5)
+        identifier = nsui.secondary(m["id"], size=10.0)
+        price = nsui.secondary(_price_text(m), size=10.0)
+        for field in (title, identifier, price):
+            # One row per model: long ids and long names truncate rather
+            # than wrap and push the next row out of its fixed height.
+            field.setLineBreakMode_(NSLineBreakByTruncatingTail)
+            field.setMaximumNumberOfLines_(1)
+
+        cell.addSubview_(title)
+        cell.addSubview_(identifier)
+        cell.addSubview_(price)
         nsui.activate([
-            stack.leadingAnchor().constraintEqualToAnchor_constant_(cell.leadingAnchor(), 8.0),
-            stack.trailingAnchor().constraintLessThanOrEqualToAnchor_constant_(
+            title.topAnchor().constraintEqualToAnchor_constant_(cell.topAnchor(), 5.0),
+            title.leadingAnchor().constraintEqualToAnchor_constant_(cell.leadingAnchor(), 8.0),
+            title.trailingAnchor().constraintLessThanOrEqualToAnchor_constant_(
                 cell.trailingAnchor(), -8.0
             ),
-            stack.centerYAnchor().constraintEqualToAnchor_(cell.centerYAnchor()),
+            identifier.leadingAnchor().constraintEqualToAnchor_(title.leadingAnchor()),
+            identifier.bottomAnchor().constraintEqualToAnchor_constant_(
+                cell.bottomAnchor(), -5.0
+            ),
+            identifier.trailingAnchor().constraintLessThanOrEqualToAnchor_constant_(
+                price.leadingAnchor(), -8.0
+            ),
+            price.trailingAnchor().constraintEqualToAnchor_constant_(cell.trailingAnchor(), -8.0),
+            price.firstBaselineAnchor().constraintEqualToAnchor_(
+                identifier.firstBaselineAnchor()
+            ),
+            price.leadingAnchor().constraintGreaterThanOrEqualToAnchor_(
+                title.leadingAnchor()
+            ),
         ])
         return cell
 
-    def tableViewSelectionDidChange_(self, notification):
-        table = notification.object()
-        row = table.selectedRow()
+    def tableViewClicked_(self, sender):
+        # Choosing on a click, not on a selection change: after filtering,
+        # the best match is already selected, and clicking the selected row
+        # does not change the selection — a selection-based handler would
+        # silently do nothing there.
+        row = sender.clickedRow()
+        if row < 0:
+            row = sender.selectedRow()
         if 0 <= row < len(self._picker._filtered):
             self._picker._choose(self._picker._filtered[row])
 
@@ -110,14 +169,27 @@ class _PickerDelegate(NSObject):
 
     def control_textView_doCommandBySelector_(self, control, text_view, selector):
         if selector == "insertNewline:":
-            if self._picker._filtered:
-                self._picker._choose(self._picker._filtered[0])
+            picker = self._picker
+            row = picker._table.selectedRow() if picker._table is not None else -1
+            if not (0 <= row < len(picker._filtered)):
+                row = 0
+            if picker._filtered:
+                picker._choose(picker._filtered[row])
             return True
         if selector in ("moveDown:", "moveUp:"):
-            table = self._picker._table
-            if table is not None and self._picker._filtered:
-                table.window().makeFirstResponder_(table)
-                table.selectRowIndexes_byExtendingSelection_(NSIndexSet.indexSetWithIndex_(0), False)
+            # Move the highlight without taking focus away from the search
+            # field or choosing anything — typing can carry on afterwards.
+            picker = self._picker
+            if not picker._filtered:
+                return True
+            table = picker._table
+            current = table.selectedRow()
+            delta = 1 if selector == "moveDown:" else -1
+            if current < 0:
+                target = 0 if delta > 0 else len(picker._filtered) - 1
+            else:
+                target = current + delta
+            picker._select_row(max(0, min(len(picker._filtered) - 1, target)))
             return True
         return False
 
@@ -125,10 +197,8 @@ class _PickerDelegate(NSObject):
 class ModelPicker:
     def __init__(self, on_change=None, placeholder="Select a model", compact=False):
         """`compact=True` shrinks the button and its minimum width for use
-        inline in an input bar (see chat_window.py) instead of a Settings
-        row, and opens the popover upward — a compact picker lives near the
-        bottom of its window, where opening downward would show it clipped
-        against (or below) the window edge."""
+        inline in a narrow bar instead of a Settings row, and opens the
+        popover upward."""
         self.on_change = on_change
         self.placeholder = placeholder
         self.compact = compact
@@ -186,6 +256,7 @@ class ModelPicker:
         keep_alive(self._delegate)
 
         self._popover = None
+        self._content_controller = None
         self._search = None
         self._table = None
 
@@ -236,10 +307,15 @@ class ModelPicker:
         table.setHeaderView_(None)
         table.setRowHeight_(ROW_HEIGHT)
         table.setBackgroundColor_(NSColor.clearColor())
+        table.setAllowsMultipleSelection_(False)
+        table.setColumnAutoresizingStyle_(NSTableViewUniformColumnAutoresizingStyle)
         column = NSTableColumn.alloc().initWithIdentifier_("model")
+        column.setWidth_(POPOVER_WIDTH - 20.0)
         table.addTableColumn_(column)
         table.setDataSource_(self._delegate)
         table.setDelegate_(self._delegate)
+        table.setTarget_(self._delegate)
+        table.setAction_("tableViewClicked:")
 
         scroll = nsui.anchor(NSScrollView.alloc().init())
         scroll.setDrawsBackground_(False)
@@ -268,8 +344,10 @@ class ModelPicker:
         search.setStringValue_("")
         self._apply_filter("")
 
+        # Retain only the current popover's controller on this picker instance
+        # so previous popovers are released instead of leaking in keep_alive().
         content_controller = _ContentController.alloc().initWithView_(container)
-        keep_alive(content_controller)
+        self._content_controller = content_controller
 
         popover = NSPopover.alloc().init()
         popover.setContentViewController_(content_controller)
@@ -286,6 +364,16 @@ class ModelPicker:
 
         AppHelper.callAfter(focus_search)
 
+    def _select_row(self, index):
+        """Highlight a row without choosing it. Used both when the filter
+        changes and when the arrow keys move through the results."""
+        if self._table is None or not (0 <= index < len(self._filtered)):
+            return
+        self._table.selectRowIndexes_byExtendingSelection_(
+            NSIndexSet.indexSetWithIndex_(index), False
+        )
+        self._table.scrollRowToVisible_(index)
+
     def _apply_filter(self, query):
         q = (query or "").strip().lower()
         if q:
@@ -296,11 +384,12 @@ class ModelPicker:
             self._filtered = list(self._models)
         if self._table is not None:
             self._table.reloadData()
-            if self._selected is not None and self._selected in self._filtered:
-                idx = self._filtered.index(self._selected)
-                self._table.selectRowIndexes_byExtendingSelection_(
-                    NSIndexSet.indexSetWithIndex_(idx), False
-                )
+            if q:
+                # A search should leave the first (best) match highlighted
+                # and scrolled into view, not keep the old selection.
+                self._select_row(0)
+            elif self._selected is not None and self._selected in self._filtered:
+                self._select_row(self._filtered.index(self._selected))
 
     def _choose(self, model):
         self._selected = model
@@ -313,8 +402,7 @@ class ModelPicker:
 
     def _update_title(self):
         if self._selected is not None:
-            badge = " 🖼" if self._selected.get("supports_images") else ""
-            self._button.setTitle_(f"{self._selected['name']}{badge}  ⌄")
+            self._button.setTitle_(f"{self._selected['name']}  ⌄")
         elif self._pending_id is not None:
             self._button.setTitle_(f"{self._pending_id}  ⌄")
         else:

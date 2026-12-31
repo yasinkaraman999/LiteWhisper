@@ -1,11 +1,11 @@
 import json
+import os
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "lite-whisper"
 CONFIG_PATH = CONFIG_DIR / "config.json"
 LOCAL_MODELS_DIR = CONFIG_DIR / "models"
 DEBUG_AUDIO_DIR = CONFIG_DIR / "debug_audio"
-CHAT_IMAGES_DIR = CONFIG_DIR / "chat_images"
 
 LOCAL_MODEL_SIZES = ["tiny", "base", "small", "medium", "large-v3-turbo"]
 
@@ -30,22 +30,30 @@ DEFAULTS = {
     "recording_window_style": "classic",  # "classic", "mini" or "none"
     "recording_window_always_show": False,
     "recording_window_dock": "bottom-2",  # "<edge>-<slot>", see DOCK_EDGES
-    "chat_model": "",  # OpenRouter model id used by the mini chat window
-    "chat_bubble_visible": True,
-    "chat_bubble_dock": "right-2",  # "<edge>-<slot>", see DOCK_EDGES — own key
-                                     # so it doesn't fight the recording overlay
 }
 
 
 def load():
     if not CONFIG_PATH.exists():
         return dict(DEFAULTS)
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        # load() is called from main-thread overlay updates as well as the
+        # hotkey path, so a truncated or hand-edited config must not raise
+        # everywhere: start from defaults instead of taking the app down.
+        return dict(DEFAULTS)
+    if not isinstance(data, dict):
+        return dict(DEFAULTS)
     return {**DEFAULTS, **data}
 
 
 def save(config):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    # Write-then-rename: a crash mid-save would otherwise leave truncated
+    # JSON behind and the next launch would silently start from defaults.
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)

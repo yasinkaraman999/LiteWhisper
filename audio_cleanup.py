@@ -25,12 +25,38 @@ def _high_pass(audio, sample_rate):
     return filtfilt(b, a, audio).astype(np.float32)
 
 
+# Above this length, denoise in sequential in-memory slices rather than letting
+# noisereduce's default chunking spin up joblib.Parallel + tempfile memmaps
+# (which spawns multiprocessing.resource_tracker and relies on /var/folders).
+_DENOISE_SLICE_SECONDS = 120
+
+
 def _reduce_noise(audio, sample_rate, strength):
     import noisereduce
 
-    return noisereduce.reduce_noise(
-        y=audio, sr=sample_rate, prop_decrease=strength
-    ).astype(np.float32)
+    max_samples = _DENOISE_SLICE_SECONDS * sample_rate
+    if len(audio) <= max_samples:
+        return noisereduce.reduce_noise(
+            y=audio,
+            sr=sample_rate,
+            prop_decrease=strength,
+            chunk_size=None,
+            n_jobs=1,
+        ).astype(np.float32)
+
+    parts = []
+    for start in range(0, len(audio), max_samples):
+        segment = audio[start : start + max_samples]
+        parts.append(
+            noisereduce.reduce_noise(
+                y=segment,
+                sr=sample_rate,
+                prop_decrease=strength,
+                chunk_size=None,
+                n_jobs=1,
+            ).astype(np.float32)
+        )
+    return np.concatenate(parts)
 
 
 def _trim_silence(audio, sample_rate):

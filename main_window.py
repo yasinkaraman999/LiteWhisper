@@ -65,7 +65,7 @@ WINDOW_HEIGHT = 620.0
 # key, sidebar title, SF Symbol, badge tint, page builder, refresh hook
 NAV_ITEMS = [
     ("home", "Home", "house.fill", NSColor.systemBlueColor(),
-     home_page.build, None),
+     home_page.build, home_page.refresh_home),
     ("config", "Configuration", "gearshape.fill", NSColor.systemGrayColor(),
      settings_window.build_configuration_page, settings_window.refresh_all),
     ("sound", "Sound", "speaker.wave.2.fill", NSColor.systemRedColor(),
@@ -74,8 +74,6 @@ NAV_ITEMS = [
      settings_window.build_overlay_page, settings_window.refresh_all),
     ("live", "Live Transcript", "bolt.fill", NSColor.systemYellowColor(),
      settings_window.build_live_page, settings_window.refresh_all),
-    ("chat", "Chat", "bubble.left.and.bubble.right.fill", NSColor.systemPinkColor(),
-     settings_window.build_chat_page, settings_window.refresh_all),
     ("transcribe", "Transcribe File", "doc.text.magnifyingglass", NSColor.systemIndigoColor(),
      file_transcribe_page.build, None),
     ("models", "Model Library", "books.vertical.fill", NSColor.systemOrangeColor(),

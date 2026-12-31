@@ -1,5 +1,13 @@
 import objc
-from AppKit import NSBezierPath, NSColor, NSImage, NSMakeRect
+from AppKit import (
+    NSBezierPath,
+    NSColor,
+    NSFontWeightSemibold,
+    NSGradient,
+    NSImage,
+    NSImageSymbolConfiguration,
+    NSMakeRect,
+)
 from Foundation import NSObject
 
 _handlers = []  # keeps control targets alive for the process lifetime
@@ -42,38 +50,54 @@ class WindowCloseObserver(NSObject):
         self._callback()
 
 
-BADGE_TILE_WHITE = 0.94
-BADGE_TILE_ALPHA = 0.92
-
-
 def compose_badge_image(symbol_name, tint_color, size=20):
-    """A rounded-square icon badge baked into one NSImage: an off-white tile
-    carrying a tinted glyph.
+    """A rounded-square icon badge styled like macOS 26 System Settings:
+    a subtly shaded tinted squircle carrying a crisp white SF Symbol glyph.
 
-    Returned flat rather than as a view so it can be handed to
-    `NSTableCellView.imageView` — which is what lets the source list style
-    and lay it out natively. Being a bitmap, it is composed once at startup
-    and does not re-render on an appearance change, so the tile is kept
-    slightly translucent to sit acceptably on either sidebar material.
+    Returned flat as an NSImage so `NSTableCellView.imageView` lays it out
+    natively in the source list and looks balanced in both Light and Dark mode.
     """
     symbol = NSImage.imageWithSystemSymbolName_accessibilityDescription_(
         symbol_name, symbol_name
     )
+    if symbol is not None:
+        cfg = NSImageSymbolConfiguration.configurationWithPointSize_weight_(
+            size * 0.56, NSFontWeightSemibold
+        ).configurationByApplyingConfiguration_(
+            NSImageSymbolConfiguration.configurationWithHierarchicalColor_(
+                NSColor.whiteColor()
+            )
+        )
+        symbol = symbol.imageWithSymbolConfiguration_(cfg)
 
     def draw(rect):
+        radius = rect.size.width * 0.26
         path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            rect, rect.size.width * 0.25, rect.size.height * 0.25
+            rect, radius, radius
         )
-        NSColor.colorWithCalibratedWhite_alpha_(
-            BADGE_TILE_WHITE, BADGE_TILE_ALPHA
-        ).setFill()
-        path.fill()
+        top = tint_color.blendedColorWithFraction_ofColor_(0.18, NSColor.whiteColor()) or tint_color
+        bottom = tint_color.blendedColorWithFraction_ofColor_(0.16, NSColor.blackColor()) or tint_color
+        grad = NSGradient.alloc().initWithStartingColor_endingColor_(top, bottom)
+        if grad is not None:
+            grad.drawInBezierPath_angle_(path, -90.0)
+        else:
+            tint_color.setFill()
+            path.fill()
 
-        inset = rect.size.width * 0.22
-        tint_color.set()
-        symbol.drawInRect_(
-            NSMakeRect(inset, inset, rect.size.width - inset * 2, rect.size.height - inset * 2)
-        )
+        # Subtle inner top highlight for a liquid-glass sheen.
+        NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.22).setStroke()
+        path.setLineWidth_(0.75)
+        path.stroke()
+
+        if symbol is not None:
+            sym_size = symbol.size()
+            max_dim = rect.size.width * 0.64
+            scale = min(max_dim / max(1.0, sym_size.width), max_dim / max(1.0, sym_size.height))
+            dw = sym_size.width * scale
+            dh = sym_size.height * scale
+            dx = (rect.size.width - dw) / 2.0
+            dy = (rect.size.height - dh) / 2.0
+            symbol.drawInRect_(NSMakeRect(dx, dy, dw, dh))
         return True
 
     return NSImage.imageWithSize_flipped_drawingHandler_((size, size), False, draw)

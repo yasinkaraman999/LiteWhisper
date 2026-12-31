@@ -1,13 +1,15 @@
+import threading
 import time
 
 from AppKit import NSPasteboard, NSPasteboardTypeString
+from Foundation import NSThread
+from PyObjCTools import AppHelper
 from pynput.keyboard import Controller, Key
 
 _kb = Controller()
 
 
-def copy(text):
-    """Puts text on the clipboard."""
+def _write_pasteboard(text):
     # NSPasteboard is used directly (instead of shelling out to pbcopy)
     # because pbcopy relies on the LANG env var to decide the text encoding,
     # which GUI-launched .app bundles don't inherit — that silently mangles
@@ -15,6 +17,29 @@ def copy(text):
     pasteboard = NSPasteboard.generalPasteboard()
     pasteboard.clearContents()
     pasteboard.setString_forType_(text, NSPasteboardTypeString)
+
+
+def copy(text):
+    """Puts text on the clipboard, always touching NSPasteboard on the main thread."""
+    if NSThread.isMainThread():
+        _write_pasteboard(text)
+        return
+
+    done = threading.Event()
+    error = [None]
+
+    def apply():
+        try:
+            _write_pasteboard(text)
+        except Exception as e:
+            error[0] = e
+        finally:
+            done.set()
+
+    AppHelper.callAfter(apply)
+    done.wait(timeout=2.0)
+    if error[0] is not None:
+        raise error[0]
 
 
 def deliver(text):

@@ -13,6 +13,7 @@ from AppKit import (
     NSBoxCustom,
     NSBoxSeparator,
     NSButton,
+    NSColor,
     NSFont,
     NSFontWeightRegular,
     NSFontWeightSemibold,
@@ -124,14 +125,14 @@ def heading(text):
     return label(text, size=13.0, weight=NSFontWeightSemibold)
 
 
-def button(title, callback, default=False):
+def button(title, callback, default=False, retain=keep_alive):
     btn = anchor(NSButton.alloc().init())
     btn.setTitle_(title)
     btn.setBezelStyle_(NSBezelStyleRounded)
     if default:
         btn.setKeyEquivalent_("\r")
     target = ButtonTarget.alloc().initWithCallback_(lambda _sender: callback())
-    keep_alive(target)
+    retain(target)
     btn.setTarget_(target)
     btn.setAction_("clicked:")
     return btn
@@ -283,11 +284,9 @@ BUBBLE_PADDING_X = 12.0
 BUBBLE_PADDING_Y = 9.0
 
 
-def bubble(text, meta=None, tint=None, trailing_gutter=0.0, size=13.0):
+def bubble(text, meta=None, tint=None, border_color=None, trailing_gutter=0.0, size=13.0):
     """A rounded message bubble: text on top, an optional small secondary
-    meta line below it, right-aligned. Shared shape for any chat-style UI
-    (transcription history, the chat window) — callers position/align the
-    returned box themselves.
+    meta line below it, right-aligned.
 
     `trailing_gutter` reserves extra space on the right of the text, e.g.
     for a hover-revealed button drawn over the bubble by the caller.
@@ -338,7 +337,9 @@ def bubble(text, meta=None, tint=None, trailing_gutter=0.0, size=13.0):
     box = anchor(NSBox.alloc().init())
     box.setBoxType_(NSBoxCustom)
     box.setTitlePosition_(NSNoTitle)
-    box.setBorderWidth_(0.0)
+    box.setBorderWidth_(1.0 if border_color is not None else 0.0)
+    if border_color is not None:
+        box.setBorderColor_(border_color)
     box.setCornerRadius_(BUBBLE_RADIUS)
     box.setFillColor_(tint if tint is not None else theme.GROUP_FILL)
     box.setContentViewMargins_((0.0, 0.0))
@@ -352,7 +353,8 @@ def group(rows):
     box = anchor(NSBox.alloc().init())
     box.setBoxType_(NSBoxCustom)
     box.setTitlePosition_(NSNoTitle)
-    box.setBorderWidth_(0.0)
+    box.setBorderWidth_(1.0)
+    box.setBorderColor_(NSColor.separatorColor().colorWithAlphaComponent_(0.30))
     box.setCornerRadius_(theme.GROUP_CORNER_RADIUS)
     box.setFillColor_(theme.GROUP_FILL)
     box.setContentViewMargins_((0.0, 0.0))

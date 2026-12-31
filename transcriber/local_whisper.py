@@ -8,6 +8,7 @@ from pathlib import Path
 from . import Transcriber
 
 _loaded_models = {}  # size -> WhisperModel
+_loaded_models_lock = threading.Lock()
 
 # Same file list faster_whisper.utils.download_model() uses internally —
 # kept in sync here so download_with_progress() populates the exact same
@@ -42,13 +43,14 @@ def _model_dir(size, download_root):
 
 
 def _get_model(size, download_root):
-    if size not in _loaded_models:
-        from faster_whisper import WhisperModel
+    with _loaded_models_lock:
+        if size not in _loaded_models:
+            from faster_whisper import WhisperModel
 
-        _loaded_models[size] = WhisperModel(
-            size, device="auto", compute_type="default", download_root=str(download_root)
-        )
-    return _loaded_models[size]
+            _loaded_models[size] = WhisperModel(
+                size, device="auto", compute_type="default", download_root=str(download_root)
+            )
+        return _loaded_models[size]
 
 
 def download_with_progress(size, download_root, on_progress):
@@ -140,7 +142,8 @@ def delete_model(size, download_root):
     d = _model_dir(size, download_root)
     if d.exists():
         shutil.rmtree(d)
-    _loaded_models.pop(size, None)
+    with _loaded_models_lock:
+        _loaded_models.pop(size, None)
 
 
 def format_size(num_bytes):
@@ -157,6 +160,14 @@ class LocalWhisperTranscriber(Transcriber):
         self.download_root = download_root
 
     def transcribe(self, wav_bytes: bytes) -> str:
+        # Without this check faster-whisper happily starts a multi-hundred-MB
+        # Hugging Face download on the transcription thread, which looks like
+        # the app hanging when the model was never installed from the UI.
+        if not is_downloaded(self.size, self.download_root):
+            raise RuntimeError(
+                f"The local {self.size} model isn't downloaded yet. "
+                "Download it from Settings -> Model Library."
+            )
         model = _get_model(self.size, self.download_root)
 
         with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:

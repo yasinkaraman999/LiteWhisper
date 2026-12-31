@@ -22,9 +22,15 @@ TEXT_TERTIARY = NSColor.tertiaryLabelColor()
 ACCENT = NSColor.controlAccentColor()
 SUCCESS = NSColor.systemGreenColor()
 DANGER = NSColor.systemRedColor()
+WARNING = NSColor.systemOrangeColor()
+AURORA_INDIGO = NSColor.systemIndigoColor()
+AURORA_PURPLE = NSColor.systemPurpleColor()
+AURORA_CYAN = NSColor.systemCyanColor()
+AURORA_PINK = NSColor.systemPinkColor()
 
 # Metrics lifted from System Settings' own layout.
-GROUP_CORNER_RADIUS = 10.0
+GROUP_CORNER_RADIUS = 12.0
+CARD_CORNER_RADIUS = 14.0
 PAGE_INSET = 20.0
 PAGE_MAX_WIDTH = 640.0
 ROW_HEIGHT = 38.0

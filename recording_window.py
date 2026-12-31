@@ -1,15 +1,15 @@
 """The floating recording overlay.
 
-A borderless, non-activating `NSPanel` that sits above every other window
-(including full-screen apps) and never takes focus, so recording never
+A borderless, non-activating `NSPanel` with macOS 26 Liquid Glass and an
+Apple Intelligence / Gemini-inspired Aurora glow. Sits above every other
+window (including full-screen apps) and never takes focus, so recording never
 interrupts whatever the user is typing into.
 
-Three states drive one custom-drawn meter:
-
-  idle        a flat resting line (only ever visible with "always show")
-  recording   a live waveform scrolling right to left off the mic level
-  processing  a travelling swell, so the wait for transcription reads as
-              work in progress rather than a freeze
+States:
+  idle        subtle resting Aurora accent line (only visible with "always show")
+  recording   silky animated Aurora waveform + GPU-rotated Aurora glass rim
+  live        cool-shifted cyan/violet Aurora waveform + rim
+  processing  flowing multi-ribbon Aurora waves + brisk rim glow while transcribing
 """
 
 import math
@@ -17,20 +17,24 @@ from collections import deque
 
 import objc
 from AppKit import (
+    NSAnimationContext,
     NSBezierPath,
+    NSBezelStyleRounded,
     NSButton,
     NSColor,
     NSEvent,
     NSFont,
     NSFontWeightMedium,
+    NSFontWeightSemibold,
     NSGlassEffectView,
+    NSGradient,
     NSImage,
     NSImageSymbolConfiguration,
     NSMakePoint,
     NSMakeRect,
     NSPanel,
     NSPointInRect,
-    NSShadow,
+    NSScreen,
     NSTextField,
     NSTimer,
     NSView,
@@ -41,43 +45,48 @@ from AppKit import (
     NSWindowStyleMaskNonactivatingPanel,
 )
 
+import aurora
 import config
 import overlay_dock
+import panel_shadow
 from ui_helpers import ButtonTarget, keep_alive
 
 STYLE_CLASSIC = "classic"
 STYLE_MINI = "mini"
 STYLE_NONE = "none"
 
-CLASSIC_SIZE = (300.0, 88.0)
-MINI_SIZE = (146.0, 38.0)
-CORNER_RADIUS = 16.0
+CLASSIC_SIZE = (308.0, 92.0)
+MINI_SIZE = (154.0, 40.0)
+CONFIRM_SIZE = (264.0, 98.0)
+CORNER_RADIUS = 18.0
+MINI_CORNER_RADIUS = 20.0
 
-# Transparent slack around the glass so its shadow has somewhere to fall
-# off. Without it the shadow is clipped at the window edge and reads as a
-# hard dark outline rather than a soft drop.
-SHADOW_PADDING = 18.0
-
-# Red through violet. Stopping short of a full turn keeps the last bar from
-# looping back to the red it started on.
-RAINBOW_HUE_SPAN = 0.82
+# Transparent slack around the glass so the drop shadow and Aurora halo can
+# fade out inside the window instead of being clipped at its edge.
+SHADOW_PADDING = panel_shadow.padding()
 
 # Visual gain on the bars. Normal speech measures around half of the meter's
-# range, so drawing it one to one leaves the bars looking flat; this lifts
-# them without touching the level itself, which stays a true 0-1 reading.
-METER_GAIN = 1.3
+# range, so lifting it makes the waveform expressive without touching the
+# underlying 0-1 loudness reading.
+METER_GAIN = 1.38
 
 FPS = 30.0
-HISTORY_LENGTH = 56  # waveform samples kept on screen
+HISTORY_LENGTH = 54  # waveform samples kept on screen
 
 _panel = None
 _meter = None
+_aurora_border = None
+_pulse_dot = None
 _hint_label = None
 _title_label = None
 _state = "idle"
 _stop_callback = None
 _live_stop_callback = None
 _style = STYLE_CLASSIC
+_confirm_panel = None
+_confirm_on_stop = None
+_confirm_on_dismiss = None
+_stop_button_target = None
 
 
 # ---------------------------------------------------------------- docking
@@ -86,6 +95,10 @@ _style = STYLE_CLASSIC
 def _current_size():
     """Size of the visible glass box."""
     return MINI_SIZE if _style == STYLE_MINI else CLASSIC_SIZE
+
+
+def _current_corner_radius():
+    return MINI_CORNER_RADIUS if _style == STYLE_MINI else CORNER_RADIUS
 
 
 def _panel_size():
@@ -145,12 +158,15 @@ class DragView(NSView):
         return objc.super(DragView, self).hitTest_(point)
 
     def mouseDown_(self, event):
-        frame = self.window().frame()
+        window = self.window()
+        if window is None:
+            return
+        frame = window.frame()
         location = NSEvent.mouseLocation()
         self._drag_origin = (location.x - frame.origin.x, location.y - frame.origin.y)
 
     def mouseDragged_(self, event):
-        if self._drag_origin is None:
+        if self._drag_origin is None or self.window() is None:
             return
         location = NSEvent.mouseLocation()
         self.window().setFrameOrigin_(
@@ -171,15 +187,17 @@ class DragView(NSView):
 
 
 class MeterView(NSView):
-    """Draws the waveform, the resting line, and the processing swell."""
+    """Draws the Aurora waveform, resting gradient line, and processing ribbons."""
 
     def initWithFrame_(self, frame):
         self = objc.super(MeterView, self).initWithFrame_(frame)
         if self is None:
             return None
         self._levels = deque([0.0] * HISTORY_LENGTH, maxlen=HISTORY_LENGTH)
+        self._smoothed_level = 0.0
         self._level_source = None
         self._phase = 0.0
+        self._color_phase = 0.0
         return self
 
     @objc.python_method
@@ -189,14 +207,27 @@ class MeterView(NSView):
     @objc.python_method
     def reset(self):
         self._levels = deque([0.0] * HISTORY_LENGTH, maxlen=HISTORY_LENGTH)
+        self._smoothed_level = 0.0
         self._phase = 0.0
 
     def tick_(self, timer):
         if _state in ("recording", "live"):
-            level = self._level_source() if self._level_source else 0.0
-            self._levels.append(level)
+            try:
+                raw = self._level_source() if self._level_source else 0.0
+            except Exception:
+                raw = 0.0
+            # Fast attack, smooth decay so the waveform feels fluid and alive.
+            alpha = 0.65 if raw > self._smoothed_level else 0.32
+            self._smoothed_level += (raw - self._smoothed_level) * alpha
+            self._levels.append(self._smoothed_level)
+            self._color_phase = (self._color_phase + 0.0055) % 1.0
         elif _state == "processing":
-            self._phase += 0.22
+            self._phase += 0.20
+            self._color_phase = (self._color_phase + 0.009) % 1.0
+            if _title_label is not None:
+                # Subtle breathing shimmer on "Transcribing..."
+                shimmer = 0.72 + 0.28 * (0.5 + 0.5 * math.sin(self._phase * 0.65))
+                _title_label.setAlphaValue_(shimmer)
         self.setNeedsDisplay_(True)
 
     def drawRect_(self, rect):
@@ -204,44 +235,70 @@ class MeterView(NSView):
         if _state in ("recording", "live"):
             self._draw_waveform(bounds)
         elif _state == "processing":
-            self._draw_swell(bounds)
+            self._draw_aurora_ribbons(bounds)
         else:
             self._draw_resting_line(bounds)
 
     @objc.python_method
     def _draw_resting_line(self, bounds):
-        NSColor.secondaryLabelColor().setStroke()
-        line = NSBezierPath.bezierPath()
-        line.setLineWidth_(2.0)
-        line.setLineCapStyle_(1)  # round
-        mid = bounds.size.height / 2.0
-        line.moveToPoint_(NSMakePoint(2.0, mid))
-        line.lineToPoint_(NSMakePoint(bounds.size.width - 2.0, mid))
-        line.stroke()
+        """A calm, static horizontal Aurora accent hairline when idle."""
+        width, height = bounds.size.width, bounds.size.height
+        mid = height / 2.0
+        pill = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+            NSMakeRect(2.0, mid - 1.25, max(2.0, width - 4.0), 2.5), 1.25, 1.25
+        )
+        colors = [
+            aurora.sample_ns_color(0.0, alpha=0.18),
+            aurora.sample_ns_color(0.25, alpha=0.52),
+            aurora.sample_ns_color(0.55, alpha=0.58),
+            aurora.sample_ns_color(0.85, alpha=0.18),
+        ]
+        grad = NSGradient.alloc().initWithColors_(colors)
+        if grad is not None:
+            grad.drawInBezierPath_angle_(pill, 0.0)
+        else:
+            NSColor.secondaryLabelColor().setFill()
+            pill.fill()
 
     @objc.python_method
     def _draw_waveform(self, bounds):
         count = len(self._levels)
         if not count:
             return
+        stops = aurora.AURORA_LIVE_STOPS if _state == "live" else aurora.AURORA_STOPS
         gap = 2.0
         bar_width = max(2.0, (bounds.size.width - gap * (count - 1)) / count)
         mid = bounds.size.height / 2.0
         max_half = mid - 2.0
 
         for i, level in enumerate(self._levels):
-            # Hue is fixed to the bar's position rather than its height, so
-            # the rainbow stays put across the meter while the bars move —
-            # tying hue to level instead would make the whole strip flash.
-            hue = (i / max(1, count - 1)) * RAINBOW_HUE_SPAN
-            NSColor.colorWithHue_saturation_brightness_alpha_(
-                hue, 0.95, 1.0, 1.0
-            ).setFill()
-
-            # Clamped so a loud peak tops out at the meter's edge instead of
-            # drawing past it.
-            half = max(1.0, min(1.0, level * METER_GAIN) * max_half)
+            t = i / max(1, count - 1)
+            # Gentle edge fade keeps the waveform tucked softly inside the glass.
+            edge_fade = math.sin(t * math.pi) ** 0.35
+            amp = min(1.0, level * METER_GAIN)
+            half = max(1.4, amp * max_half)
             x = i * (bar_width + gap)
+
+            # Soft outer bloom behind louder peaks for a luminous Aurora feel.
+            if amp > 0.25:
+                glow_alpha = min(0.32, (amp - 0.20) * 0.40) * (0.45 + 0.55 * edge_fade)
+                aurora.sample_ns_color(
+                    t * 0.75, phase=self._color_phase, alpha=glow_alpha, stops=stops
+                ).setFill()
+                glow_pad = 1.6
+                glow_w = bar_width + glow_pad * 2.0
+                glow_h = min(bounds.size.height, half * 2.0 + glow_pad * 2.0)
+                glow_path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    NSMakeRect(x - glow_pad, mid - glow_h / 2.0, glow_w, glow_h),
+                    glow_w / 2.0,
+                    glow_w / 2.0,
+                )
+                glow_path.fill()
+
+            bar_alpha = (0.42 + 0.56 * max(edge_fade, amp))
+            aurora.sample_ns_color(
+                t * 0.75, phase=self._color_phase, alpha=bar_alpha, stops=stops
+            ).setFill()
             path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
                 NSMakeRect(x, mid - half, bar_width, half * 2.0),
                 bar_width / 2.0,
@@ -250,25 +307,26 @@ class MeterView(NSView):
             path.fill()
 
     @objc.python_method
-    def _draw_swell(self, bounds):
-        """Three offset sine waves, which read as water rather than a spinner."""
+    def _draw_aurora_ribbons(self, bounds):
+        """Intertwined flowing Aurora ribbons while transcription is in flight."""
         width, height = bounds.size.width, bounds.size.height
         mid = height / 2.0
-        amplitude = min(mid - 3.0, height * 0.3)
+        amplitude = min(mid - 3.5, height * 0.34)
+        steps = max(2, int(width // 3))
 
-        for wavelength, speed, alpha in (
-            (1.0, 1.0, 0.95), (1.7, -0.6, 0.55), (2.4, 0.35, 0.35)
-        ):
-            NSColor.whiteColor().colorWithAlphaComponent_(alpha).setStroke()
+        ribbons = (
+            (1.15, 1.05, 0.00, 0.92, 2.2),
+            (1.65, -0.75, 0.28, 0.75, 2.0),
+            (2.25, 0.52, 0.56, 0.58, 1.8),
+            (0.85, -0.40, 0.78, 0.45, 1.6),
+        )
+
+        for wavelength, speed, color_offset, alpha, line_w in ribbons:
             path = NSBezierPath.bezierPath()
-            path.setLineWidth_(2.0)
             path.setLineCapStyle_(1)
-            steps = int(width)
             for step in range(steps + 1):
-                x = float(step)
+                x = width * (step / steps)
                 t = x / width * math.pi * 2.0 * wavelength
-                # Tapering the ends keeps the strokes from clipping flat
-                # against the panel edges.
                 envelope = math.sin(x / width * math.pi)
                 y = mid + math.sin(t + self._phase * speed) * amplitude * envelope
                 point = NSMakePoint(x, y)
@@ -276,6 +334,19 @@ class MeterView(NSView):
                     path.moveToPoint_(point)
                 else:
                     path.lineToPoint_(point)
+
+            # Soft wider under-glow ribbon
+            aurora.sample_ns_color(
+                color_offset, phase=self._color_phase, alpha=alpha * 0.24
+            ).setStroke()
+            path.setLineWidth_(line_w * 2.8)
+            path.stroke()
+
+            # Crisp bright ribbon core
+            aurora.sample_ns_color(
+                color_offset, phase=self._color_phase, alpha=alpha
+            ).setStroke()
+            path.setLineWidth_(line_w)
             path.stroke()
 
 
@@ -283,37 +354,39 @@ class MeterView(NSView):
 
 
 def _stop_button(symbol, size):
+    global _stop_button_target
     button = NSButton.alloc().initWithFrame_(NSMakeRect(0, 0, size, size))
     image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, "Stop")
-    configuration = NSImageSymbolConfiguration.configurationWithPointSize_weight_(
-        size * 0.62, NSFontWeightMedium
-    )
-    button.setImage_(image.imageWithSymbolConfiguration_(configuration))
+    if image is not None:
+        configuration = NSImageSymbolConfiguration.configurationWithPointSize_weight_(
+            size * 0.62, NSFontWeightMedium
+        )
+        button.setImage_(image.imageWithSymbolConfiguration_(configuration))
     button.setBordered_(False)
-    button.setContentTintColor_(NSColor.systemRedColor())
-    target = ButtonTarget.alloc().initWithCallback_(lambda _sender: _on_stop_clicked())
-    keep_alive(target)
-    button.setTarget_(target)
+    button.setContentTintColor_(NSColor.systemPinkColor())
+    _stop_button_target = ButtonTarget.alloc().initWithCallback_(lambda _sender: _on_stop_clicked())
+    button.setTarget_(_stop_button_target)
     button.setAction_("clicked:")
     return button
 
 
-def _label(text, size, color):
+def _label(text, size, color, weight=NSFontWeightMedium):
     field = NSTextField.alloc().init()
     field.setStringValue_(text)
     field.setBezeled_(False)
     field.setDrawsBackground_(False)
     field.setEditable_(False)
     field.setSelectable_(False)
-    field.setFont_(NSFont.systemFontOfSize_weight_(size, NSFontWeightMedium))
+    field.setFont_(NSFont.systemFontOfSize_weight_(size, weight))
     field.setTextColor_(color)
     return field
 
 
 def _build_panel():
-    global _panel, _meter, _hint_label, _title_label
+    global _panel, _meter, _aurora_border, _pulse_dot, _hint_label, _title_label
 
     width, height = _current_size()
+    corner_radius = _current_corner_radius()
     panel_width, panel_height = _panel_size()
 
     panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
@@ -325,9 +398,6 @@ def _build_panel():
     panel.setLevel_(25)  # NSStatusWindowLevel: above normal and floating windows
     panel.setOpaque_(False)
     panel.setBackgroundColor_(NSColor.clearColor())
-    # AppKit's own window shadow traces the window rectangle, which around a
-    # rounded translucent panel shows up as a hard dark border. The glass
-    # carries a soft layer shadow of its own instead.
     panel.setHasShadow_(False)
     panel.setHidesOnDeactivate_(False)
     panel.setBecomesKeyOnlyIfNeeded_(True)
@@ -343,29 +413,32 @@ def _build_panel():
     )
     panel.setContentView_(background)
 
-    # The controls go inside the glass rather than on top of it: WWDC25 is
-    # explicit that glass must own its content, not sit behind it as a
-    # sibling, or it cannot shade what it is covering.
     content = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, width, height))
 
     if _style == STYLE_MINI:
-        _meter = MeterView.alloc().initWithFrame_(NSMakeRect(12, 9, width - 52, height - 18))
+        _meter = MeterView.alloc().initWithFrame_(NSMakeRect(14, 9, width - 54, height - 18))
         content.addSubview_(_meter)
         stop = _stop_button("stop.circle.fill", 22)
-        stop.setFrame_(NSMakeRect(width - 32, (height - 22) / 2.0, 22, 22))
+        stop.setFrame_(NSMakeRect(width - 33, (height - 22) / 2.0, 22, 22))
         content.addSubview_(stop)
         _title_label = None
         _hint_label = None
+        _pulse_dot = None
     else:
-        _title_label = _label("Recording", 12.0, NSColor.labelColor())
-        _title_label.setFrame_(NSMakeRect(16, height - 28, width - 60, 16))
+        _pulse_dot = aurora.PulseDotView.alloc().initWithFrame_(
+            NSMakeRect(16, height - 24, 8, 8)
+        )
+        content.addSubview_(_pulse_dot)
+
+        _title_label = _label("Recording", 12.0, NSColor.labelColor(), weight=NSFontWeightSemibold)
+        _title_label.setFrame_(NSMakeRect(30, height - 29, width - 76, 17))
         content.addSubview_(_title_label)
 
         stop = _stop_button("stop.circle.fill", 24)
-        stop.setFrame_(NSMakeRect(width - 40, height - 32, 24, 24))
+        stop.setFrame_(NSMakeRect(width - 40, height - 33, 24, 24))
         content.addSubview_(stop)
 
-        _meter = MeterView.alloc().initWithFrame_(NSMakeRect(16, 26, width - 32, 26))
+        _meter = MeterView.alloc().initWithFrame_(NSMakeRect(16, 27, width - 32, 28))
         content.addSubview_(_meter)
 
         _hint_label = _label(
@@ -374,9 +447,19 @@ def _build_panel():
         _hint_label.setFrame_(NSMakeRect(16, 8, width - 32, 14))
         content.addSubview_(_hint_label)
 
-    glass = _glass_view(NSMakeRect(SHADOW_PADDING, SHADOW_PADDING, width, height))
+    glass_frame = NSMakeRect(SHADOW_PADDING, SHADOW_PADDING, width, height)
+    for shadow in panel_shadow.shadow_views(glass_frame, corner_radius):
+        background.addSubview_(shadow)
+    glass = _glass_view(glass_frame, corner_radius)
     glass.setContentView_(content)
     background.addSubview_(glass)
+
+    # Rotating GPU Aurora rim sits above the glass (hitTest returns None so
+    # dragging and the stop button remain untouched).
+    _aurora_border = aurora.AuroraBorderView.alloc().initWithFrame_cornerRadius_lineWidth_(
+        glass_frame, corner_radius, 2.0
+    )
+    background.addSubview_(_aurora_border)
 
     _panel = panel
     _move_to_dock(config.load()["recording_window_dock"])
@@ -403,19 +486,11 @@ def _set_animating(animating):
         _timer = None
 
 
-def _glass_view(frame):
+def _glass_view(frame, corner_radius=CORNER_RADIUS):
     """The Liquid Glass backing macOS 26 uses for floating elements."""
     glass = NSGlassEffectView.alloc().initWithFrame_(frame)
-    glass.setCornerRadius_(CORNER_RADIUS)
+    glass.setCornerRadius_(corner_radius)
     glass.setWantsLayer_(True)
-
-    # Wide and soft, offset only slightly downward: a diffuse lift off the
-    # desktop rather than an outline hugging the panel.
-    shadow = NSShadow.alloc().init()
-    shadow.setShadowColor_(NSColor.blackColor().colorWithAlphaComponent_(0.30))
-    shadow.setShadowBlurRadius_(16.0)
-    shadow.setShadowOffset_((0.0, -3.0))
-    glass.setShadow_(shadow)
     return glass
 
 
@@ -423,6 +498,169 @@ def _on_stop_clicked():
     callback = _live_stop_callback if _state == "live" else _stop_callback
     if callback is not None:
         callback()
+
+
+# ------------------------------------------------------ stop confirmation
+
+
+class _FirstMouseButton(NSButton):
+    """A button that answers the first click even while the app is in the
+    background, which is how the whole overlay behaves. Without this the
+    first click would only activate the app and the answer would be lost."""
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+
+def _confirm_button(title, callback):
+    button = _FirstMouseButton.alloc().initWithFrame_(NSMakeRect(0, 0, 76.0, 26.0))
+    button.setTitle_(title)
+    button.setBezelStyle_(NSBezelStyleRounded)
+    target = ButtonTarget.alloc().initWithCallback_(lambda _sender: callback())
+    keep_alive(target)
+    button.setTarget_(target)
+    button.setAction_("clicked:")
+    return button
+
+
+def _accept_confirm():
+    global _confirm_on_stop
+    callback = _confirm_on_stop
+    dismiss_stop_prompt()
+    if callback is not None:
+        callback()
+
+
+def _dismiss_confirm():
+    global _confirm_on_dismiss
+    callback = _confirm_on_dismiss
+    dismiss_stop_prompt()
+    if callback is not None:
+        callback()
+
+
+def _build_confirm_panel():
+    global _confirm_panel
+
+    width, height = CONFIRM_SIZE
+    panel_width = width + SHADOW_PADDING * 2
+    panel_height = height + SHADOW_PADDING * 2
+
+    panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+        NSMakeRect(0, 0, panel_width, panel_height),
+        NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
+        2,
+        False,
+    )
+    panel.setLevel_(26)
+    panel.setOpaque_(False)
+    panel.setBackgroundColor_(NSColor.clearColor())
+    panel.setHasShadow_(False)
+    panel.setHidesOnDeactivate_(False)
+    panel.setBecomesKeyOnlyIfNeeded_(True)
+    panel.setMovableByWindowBackground_(False)
+    panel.setCollectionBehavior_(
+        NSWindowCollectionBehaviorCanJoinAllSpaces
+        | NSWindowCollectionBehaviorFullScreenAuxiliary
+        | NSWindowCollectionBehaviorStationary
+    )
+
+    background = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, panel_width, panel_height))
+    panel.setContentView_(background)
+
+    content = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, width, height))
+
+    question = _label("Stop recording?", 12.5, NSColor.labelColor(), weight=NSFontWeightSemibold)
+    question.setFrame_(NSMakeRect(16, height - 32, width - 32, 17))
+    content.addSubview_(question)
+
+    detail = _label("The recording will be discarded.", 10.5, NSColor.secondaryLabelColor())
+    detail.setFrame_(NSMakeRect(16, height - 51, width - 32, 14))
+    content.addSubview_(detail)
+
+    button_width, button_height = 76.0, 26.0
+    no = _confirm_button("No", _dismiss_confirm)
+    no.setFrame_(NSMakeRect(width - 16 - button_width, 12, button_width, button_height))
+    yes = _confirm_button("Yes", _accept_confirm)
+    yes.setFrame_(
+        NSMakeRect(width - 16 - button_width * 2 - 8, 12, button_width, button_height)
+    )
+    content.addSubview_(no)
+    content.addSubview_(yes)
+
+    glass_frame = NSMakeRect(SHADOW_PADDING, SHADOW_PADDING, width, height)
+    for shadow in panel_shadow.shadow_views(glass_frame, CORNER_RADIUS):
+        background.addSubview_(shadow)
+    glass = _glass_view(glass_frame, CORNER_RADIUS)
+    glass.setContentView_(content)
+    background.addSubview_(glass)
+
+    border = aurora.AuroraBorderView.alloc().initWithFrame_cornerRadius_lineWidth_(
+        glass_frame, CORNER_RADIUS, 1.5
+    )
+    border.set_state(active=False, idle_opacity=0.45)
+    background.addSubview_(border)
+
+    _confirm_panel = panel
+    return panel
+
+
+def _position_confirm_panel():
+    width = CONFIRM_SIZE[0] + SHADOW_PADDING * 2
+    height = CONFIRM_SIZE[1] + SHADOW_PADDING * 2
+
+    if _panel is not None and _panel.isVisible():
+        anchor_frame = _panel.frame()
+        screen = _panel.screen() or NSScreen.mainScreen()
+    else:
+        anchor_frame = None
+        screen = NSScreen.mainScreen()
+
+    if screen is None:
+        _confirm_panel.center()
+        return
+
+    visible = screen.visibleFrame()
+    if anchor_frame is not None:
+        x = anchor_frame.origin.x + (anchor_frame.size.width - width) / 2.0
+        y = anchor_frame.origin.y + anchor_frame.size.height + 6.0
+        # Below the overlay when the overlay is docked along the top edge.
+        if y + height > visible.origin.y + visible.size.height:
+            y = anchor_frame.origin.y - height - 6.0
+    else:
+        # No overlay on screen (style "none"): park it near the top centre.
+        x = visible.origin.x + (visible.size.width - width) / 2.0
+        y = visible.origin.y + visible.size.height - height - 60.0
+
+    x = max(
+        visible.origin.x + 6.0,
+        min(x, visible.origin.x + visible.size.width - width - 6.0),
+    )
+    y = max(
+        visible.origin.y + 6.0,
+        min(y, visible.origin.y + visible.size.height - height - 6.0),
+    )
+    _confirm_panel.setFrameOrigin_(NSMakePoint(x, y))
+
+
+def prompt_stop(on_stop, on_dismiss=None):
+    """Ask "Stop recording?" in a floating panel that never steals focus.
+
+    Yes runs `on_stop`; No dismisses the prompt and the recording carries on.
+    Must run on the main thread.
+    """
+    global _confirm_on_stop, _confirm_on_dismiss
+    _confirm_on_stop = on_stop
+    _confirm_on_dismiss = on_dismiss
+    if _confirm_panel is None:
+        _build_confirm_panel()
+    _position_confirm_panel()
+    _confirm_panel.orderFrontRegardless()
+
+
+def dismiss_stop_prompt():
+    if _confirm_panel is not None:
+        _confirm_panel.orderOut_(None)
 
 
 # ------------------------------------------------------------------- API
@@ -440,18 +678,17 @@ _level_source = None
 
 
 def _rebuild_if_needed(level_source=None):
-    """Rebuild the panel when the configured style changes.
-
-    Classic and mini differ in size and contents, so a style change means a
-    new panel rather than a reflow.
-    """
-    global _panel, _style, _level_source
+    """Rebuild the panel when the configured style changes."""
+    global _panel, _aurora_border, _pulse_dot, _style, _level_source
     if level_source is not None:
         _level_source = level_source
 
     style = config.load()["recording_window_style"]
     if style == STYLE_NONE:
         if _panel is not None:
+            _set_animating(False)
+            if _aurora_border is not None:
+                _aurora_border.set_state(active=False)
             _panel.orderOut_(None)
         _style = style
         return
@@ -460,10 +697,13 @@ def _rebuild_if_needed(level_source=None):
         return
 
     if _panel is not None:
-        # The timer retains the old meter, so it must go before the rebuild.
         _set_animating(False)
+        if _aurora_border is not None:
+            _aurora_border.set_state(active=False)
         _panel.orderOut_(None)
         _panel = None
+        _aurora_border = None
+        _pulse_dot = None
 
     _style = style
     _build_panel()
@@ -471,8 +711,50 @@ def _rebuild_if_needed(level_source=None):
         _meter.set_level_source(_level_source)
 
 
+def _sync_aurora_effects(state):
+    if _aurora_border is not None:
+        if state == "recording":
+            _aurora_border.set_state(
+                active=True, speed=4.2, intensity=0.95, stops=aurora.AURORA_STOPS
+            )
+        elif state == "live":
+            _aurora_border.set_state(
+                active=True, speed=3.6, intensity=0.95, stops=aurora.AURORA_LIVE_STOPS
+            )
+        elif state == "processing":
+            _aurora_border.set_state(
+                active=True, speed=2.4, intensity=1.0, stops=aurora.AURORA_STOPS
+            )
+        else:
+            _aurora_border.set_state(
+                active=False, idle_opacity=0.26, stops=aurora.AURORA_STOPS
+            )
+
+    if _pulse_dot is not None:
+        if state == "recording":
+            _pulse_dot.set_appearance((0.93, 0.28, 0.60), pulsing=True)
+        elif state == "live":
+            _pulse_dot.set_appearance((0.13, 0.83, 0.93), pulsing=True)
+        elif state == "processing":
+            _pulse_dot.set_appearance((0.55, 0.36, 0.96), pulsing=True)
+        else:
+            _pulse_dot.set_appearance((0.52, 0.56, 0.66), pulsing=False)
+
+
+def _show_panel_smoothly():
+    was_visible = _panel.isVisible()
+    if not was_visible:
+        _panel.setAlphaValue_(0.0)
+    _panel.orderFrontRegardless()
+    if not was_visible:
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.currentContext().setDuration_(0.16)
+        _panel.animator().setAlphaValue_(1.0)
+        NSAnimationContext.endGrouping()
+
+
 def set_state(state):
-    """Move the overlay to "idle", "recording" or "processing".
+    """Move the overlay to "idle", "recording", "live", or "processing".
 
     Must run on the main thread; callers on worker threads should hand this
     to AppHelper.callAfter.
@@ -483,6 +765,8 @@ def set_state(state):
     cfg = config.load()
     if cfg["recording_window_style"] == STYLE_NONE:
         _set_animating(False)
+        if _aurora_border is not None:
+            _aurora_border.set_state(active=False)
         if _panel is not None:
             _panel.orderOut_(None)
         return
@@ -495,11 +779,12 @@ def set_state(state):
         _meter.reset()
 
     if _title_label is not None:
+        _title_label.setAlphaValue_(1.0)
         _title_label.setStringValue_(
             {
                 "recording": "Recording",
-                "live": "Live",
-                "processing": "Transcribing...",
+                "live": "Live Dictation",
+                "processing": "Transcribing…",
             }.get(state, "Ready")
         )
     if _hint_label is not None:
@@ -507,16 +792,20 @@ def set_state(state):
             hint = "\u21e7\u2325Space to stop \u00b7 esc to cancel"
         elif state == "recording":
             hint = "\u2325Space to stop \u00b7 esc to cancel"
+        elif state == "processing":
+            hint = "Cleaning audio & generating text"
         else:
-            hint = "\u2325Space to start \u00b7 \u21e7\u2325Space for live"
+            hint = "\u2325Space to start \u00b7 esc to cancel"
         _hint_label.setStringValue_(hint)
 
     if state == "idle" and not cfg["recording_window_always_show"]:
         _set_animating(False)
+        _sync_aurora_effects("idle")
         _panel.orderOut_(None)
     else:
         _move_to_dock(cfg["recording_window_dock"])
-        _panel.orderFrontRegardless()
+        _show_panel_smoothly()
+        _sync_aurora_effects(state)
         _set_animating(state in ("recording", "live", "processing"))
         if _meter is not None:
             _meter.setNeedsDisplay_(True)
